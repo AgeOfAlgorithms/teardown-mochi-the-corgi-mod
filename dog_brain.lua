@@ -33,7 +33,11 @@ local CFG = {
 	followNear = 2.0, followFar = 4.0,     -- follow: stop within, trot beyond, run beyond 2x
 	freeRange = 7.0,                       -- free: comes closer to people farther than this
 	comeStop = 1.1,
-	catchUp = 45,                          -- m from everyone: appears behind its person
+	-- teleports (the user, 2026-12-01, as Duchess: "How can I keep the cat in one place ... while I'm driving or
+	-- flying?"): no catch-up by distance; only stuck on an ordered way, long in the water, or out of the map
+	stuckFar = 4,                          -- m: stuck is heading for something farther than this, barely moving, for stuckFor
+	wetFor = 45,                           -- s swimming without getting out: he appears by the nearest player
+	outFallSpeed = 20, outProbe = 500,     -- out of the map: falling faster (m/s) with nothing within outProbe m below
 	stuckFor = 4.0,
 	reachBall = 0.55, deliver = 1.4,
 	snatchHold = 0.9,                      -- s a treat is held out near its mouth before it takes it
@@ -82,7 +86,6 @@ local CFG = {
 	nearby = 20,                           -- m: a player this close (and paying attention) keeps him by them
 	wanderMin = 4, wanderMax = 10,         -- m a wander leg goes
 	wanderLeash = 30,                      -- m from the nearest player (when anyone is within 60 m)
-	wanderFar = 150,                       -- m: only this far from everyone does he appear behind someone while wandering
 	callFrom = 4,                          -- m: his name called from farther brings him
 	-- loud sounds (the user: "if there's a loud sound, the dog will turn towards the source"): the host's game hears them
 	-- (GetLastSound) and tells the server; he faces the source when standing about, glances at it while busy
@@ -1615,21 +1618,37 @@ function MochiSpawner(mid)
 	return best
 end
 
--- a new dog at the marker b (its middle mid), for the host
-local function spawnDog(b, mid, host)
-	local M = newDog(freeNum())
+-- the ground under the marker b (its middle mid): where a dog stands
+local function markerSpot(b, mid)
 	filter()
 	QueryRejectBody(b)
 	local hit, d = QueryRaycast(VecAdd(mid, Vec(0, 0.3, 0)), Vec(0, -1, 0), 12, 0.08)
-	local pos = Vec(mid[1], hit and (mid[2] + 0.3 - d - 0.08) or mid[2], mid[3])
-	with(M, arrive, pos, host, "You just arrived: your owner " .. nameOf(host) ..
+	return Vec(mid[1], hit and (mid[2] + 0.3 - d - 0.08) or mid[2], mid[3])
+end
+
+-- a new dog at the marker, for the host
+local function spawnDog(b, mid, host)
+	local M = newDog(freeNum())
+	with(M, arrive, markerSpot(b, mid), host, "You just arrived: your owner " .. nameOf(host) ..
 		" brought you here. You see your people (and maybe other dogs). You're so happy to see them!")
 	W.spawnedN = W.spawnedN + 1
 	return M
 end
 
--- one living Mochi at a time (the user, 2026-11-04: "disable spawning if mochi is already on the map. Only 1 mochi
--- allowed per session"): the spawn menu brings one only once he has died
+-- (the current dog) the host places him on the spot: there, facing them, whatever he was doing (his orders stay)
+local function placeDog(pos, host)
+	local M = MOCHI
+	M.pos = pos
+	M.yaw = yawTo(pos, feet(host))
+	M.vy, M.speed, M.stuckT, M.wetT, M.path, M.wander, M.sniff, M.flee = 0, 0, 0, 0, nil, nil, nil, nil
+	M.look, M.lookUntil = host, now() + 3
+	attend()
+	wag(3, 1)
+	if M.carry and W.ball and IsHandleValid(W.ball) then SetBodyTransform(W.ball, Transform(mouthWorld())) end
+end
+
+-- one living Mochi at a time (the user, 2026-11-04: "Only 1 mochi allowed per session"): while he lives the spawn
+-- menu brings him to the spot instead (the user, 2026-12-01: "spawning mochi should teleport him to the spot")
 CFG.onlyOne = true                       -- (false: the host spawns as many as he likes - the multi-dog code stays)
 local function livingDog()
 	if not CFG.onlyOne then return nil end
@@ -1637,7 +1656,8 @@ local function livingDog()
 	return nil
 end
 
--- (each tick) the markers placed since: a dog for the host's when none is alive, nothing for anyone else's
+-- (each tick) the markers placed since: for the host's, the living dog moves there (none alive: a new one); nothing
+-- for anyone else's
 local function markersTick()
 	local ok, list = pcall(FindBodies, "mochispawn", true)
 	for _, b in ipairs(ok and type(list) == "table" and list or {}) do
@@ -1645,14 +1665,10 @@ local function markersTick()
 			local mid = bodyMid(b)
 			local who = MochiSpawner(mid)
 			local host = hostPlayer()
-			local D = livingDog()
-			if who and who == host and not D then spawnDog(b, mid, host)
-			else
-				W.refusedN = W.refusedN + 1                             -- (not the host's: no dog - the user, 2026-11-04)
-				if D and who and who == host then
-					W.onlyText, W.onlyT = "Only one " .. MOCHI_BASE .. " at a time: " .. D.name .. " is already here", now()
-				end
-			end
+			if who and who == host then
+				local D = livingDog()
+				if D then with(D, placeDog, markerSpot(b, mid), host) else spawnDog(b, mid, host) end
+			else W.refusedN = W.refusedN + 1 end                        -- (not the host's: nothing - the user, 2026-11-04)
 			Delete(b)
 		end
 	end
@@ -2017,34 +2033,80 @@ local function fall(dt)
 	end
 end
 
--- far from everyone, stuck, or fallen out of the world: it appears behind its person
+-- a spot on dry ground r m from a point (the ball, a thing he's after): 8 directions round it, else the point itself
+local function spotAround(pos, r)
+	for i = 0, 7 do
+		local a = i * math.pi / 4
+		local x, z = pos[1] + math.sin(a) * r, pos[3] + math.cos(a) * r
+		local g = groundAt(x, pos[2] + 0.5, z)
+		if g and not floatAt(Vec(x, g, z), g) then return Vec(x, g, z) end
+	end
+	return VecCopy(pos)
+end
+
+-- what an order has him after, for the stuck teleport: a player p, or a point (the ball, a thing he attacks); nothing
+-- when no order has him heading anywhere (wandering, treats, free, staying; a relay walks or gives up)
+local function orderedTarget()
+	local M = MOCHI
+	if M.attack then
+		if M.attack.p then return alive(M.attack.p) and M.attack.p or nil end
+		return nil, attackPoint()
+	end
+	if M.mode == "follow" or M.mode == "come" then return alive(M.target) and M.target or nil end
+	if M.mode == "fetch" and M.fetch then
+		local F = M.fetch
+		if F.phase == "bring" then return alive(F.to) and F.to or nil end
+		local h = ballHolder()
+		if h then return h end
+		if W.ball and IsHandleValid(W.ball) then return nil, bodyPos(W.ball) end
+	end
+	return nil
+end
+
+-- he appears somewhere else only: stuck on an ordered way (by that person, or by the ball / thing), swimming for
+-- wetFor s without getting out (by the nearest player), or out of the map (by his person). Never because they're far
 local function rescue(dt, goalPos)
 	local M = MOCHI
-	local p, d = nearestPlayer(M.pos)
-	local who = (M.mode == "follow" or M.mode == "come") and alive(M.target) and M.target or p
-	if not who then return end
-	local far = hdist(feet(who), M.pos)
 	local stuck = false
-	if goalPos and M.speed < 0.2 and not M.act and hdist(goalPos, M.pos) > 5 then
-		M.stuckT = M.stuckT + dt
+	if goalPos and M.speed < 0.2 and not M.act and hdist(goalPos, M.pos) > CFG.stuckFar then
+		M.stuckT = (M.stuckT or 0) + dt
 		stuck = M.stuckT > CFG.stuckFor
 	else
 		M.stuckT = 0
 	end
-	local wandering = M.wander ~= nil
-	if stuck and wandering then M.wander.to, M.stuckT, stuck = nil, 0, false end
-	local relaying = M.mode == "relay"                              -- (carrying a message: no appearing by anyone - he
-	if relaying then stuck = false end                              --  walks there, or relayTick gives up)
 	if M.flee then
 		if stuck then M.flee.to, M.stuckT = nil, 0 end
-		return
+		stuck = false
 	end
-	if (far > ((wandering or relaying) and CFG.wanderFar or CFG.catchUp) and M.mode ~= "stay") or stuck or M.pos[2] < feet(who)[2] - 60 then
-		M.pos = spotNear(who, 1.6)
-		M.vy, M.speed, M.stuckT, M.path = 0, 0, 0, nil
-		M.yaw = yawTo(M.pos, feet(who))
-		if M.carry and W.ball and IsHandleValid(W.ball) then SetBodyTransform(W.ball, Transform(mouthWorld())) end
+	local tp, point
+	if stuck then
+		tp, point = orderedTarget()
+		if not (tp or point) then                                       -- (his own idea: another one)
+			if M.wander then M.wander.to = nil end
+			M.sniff, M.stuckT, stuck = nil, 0, false
+		end
 	end
+	M.wetT = M.swim and (M.wetT or 0) + dt or 0
+	local soaked = M.wetT > CFG.wetFor
+	local out = false
+	if not M.grounded and not M.swim and M.vy < -CFG.outFallSpeed then
+		filter()
+		out = not QueryRaycast(M.pos, Vec(0, -1, 0), CFG.outProbe, 0.1)
+	end
+	if not (stuck or soaked or out) then return end
+	local near_ = nearestPlayer(M.pos) or hostPlayer()
+	if soaked then tp, point = near_, nil
+	elseif out then
+		tp, point = (M.mode == "follow" or M.mode == "come") and alive(M.target) and M.target or near_, nil
+	end
+	local at, face
+	if point then at, face = spotAround(point, 1.0), point
+	elseif tp then at, face = spotNear(tp, 1.6), feet(tp)
+	else return end
+	M.pos = at
+	M.vy, M.speed, M.stuckT, M.wetT, M.path = 0, 0, 0, 0, nil
+	M.yaw = yawTo(M.pos, face)
+	if M.carry and W.ball and IsHandleValid(W.ball) then SetBodyTransform(W.ball, Transform(mouthWorld())) end
 end
 
 -- ---- the toys, every step: thrown balls, a lost ball (the world's one ball), and treats held out (each dog)
@@ -3041,7 +3103,6 @@ function MochiServerTick(dt)
 			end
 		end
 		shared.mochis = {n = W.n, d = d, maxHp = CFG.hp, ball = (not W.ballIn and W.ball) or 0, ballIn = W.ballIn or 0,
-			bounceN = W.bounceN, why = why or standingWhy(),
-			only = (W.onlyT and t - W.onlyT < 4) and W.onlyText or nil}
+			bounceN = W.bounceN, why = why or standingWhy()}
 	end
 end

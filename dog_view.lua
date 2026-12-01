@@ -486,15 +486,6 @@ function MochiClientDraw()
 	-- the host learns why the dogs can't talk (the AI off, its budget spent, an error and Koetama's reason), near one -
 	-- once, however many dogs there are
 	local okH, isHost = pcall(IsPlayerHost, me)
-	if okH and isHost and type(S.only) == "string" then              -- (a spawn refused: one dog at a time)
-		UiPush()
-		UiTranslate(UiCenter(), UiHeight() - 120)
-		UiAlign("center middle")
-		UiFont("bold.ttf", 18)
-		UiColor(1, 0.65, 0.3, 0.9)
-		UiText(S.only)
-		UiPop()
-	end
 	if okH and isHost and type(S.why) == "string" and S.why ~= "" and nearD < 15 then
 		UiPush()
 		UiTranslate(UiCenter(), UiHeight() - 90)
